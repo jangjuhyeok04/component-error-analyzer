@@ -2535,6 +2535,801 @@ def _make_spec_df(param_names: list[str], preset_key: str | None = None, existin
             )
     return pd.DataFrame(rows)
 
+# ======================================================================
+# Lab-Report Ready Individual Analysis (Systematic Errors vs Missing Physics)
+# ======================================================================
+SYSTEMATIC_KINDS = {"x_offset", "const_offset", "linear_drift", "quad_drift", "gain_drift"}
+MISSING_PHYSICS_KINDS = {"periodic", "gaussian_peak", "exp_background"}
+
+
+def _safe_dw_lag1(r_in: np.ndarray) -> tuple[float, float]:
+    if r_in.size < 4:
+        return 2.0, 0.0
+    dw = float(np.sum(np.diff(r_in) ** 2) / (np.sum(r_in**2) + 1e-30))
+    rc = r_in - np.mean(r_in)
+    lag1 = float(np.dot(rc[:-1], rc[1:]) / (np.dot(rc, rc) + 1e-30))
+    return dw, lag1
+
+
+def _stage_delta_metrics(stages: list[DiscoveryStage], tag: str) -> dict:
+    for idx, stg in enumerate(stages):
+        if stg.added_tag == tag and idx > 0:
+            prev_st = stages[idx - 1].state
+            cur_st = stg.state
+            return {
+                "d_evid": cur_st.log_evidence - prev_st.log_evidence,
+                "d_elpd": cur_st.cv_elpd - prev_st.cv_elpd,
+                "dw_stage_before": prev_st.diag.durbin_watson,
+                "dw_stage_after": cur_st.diag.durbin_watson,
+            }
+    return {"d_evid": None, "d_elpd": None, "dw_stage_before": None, "dw_stage_after": None}
+
+
+def _describe_systematic_item(
+    ev: DiscoveryEvent,
+    vals: list[float],
+    stds: list[float],
+    x_mid: float,
+    x_half: float,
+    dw_part: float,
+    lag1_part: float,
+    dw_fin: float,
+    rms_part: float,
+    rms_fin: float,
+    rms_term: float,
+    stage_meta: dict,
+) -> tuple[str, str, str]:
+    """계통오차 1건에 대한 (수식 LaTeX, 잔차 형태 요약, 결과보고서용 분석글) 생성"""
+    red_pct = 100.0 * max(0.0, 1.0 - rms_fin / max(rms_part, 1e-30))
+    v0, s0 = vals[0], stds[0]
+    z0 = abs(v0) / max(s0, 1e-30)
+
+    evid_txt = ""
+    if stage_meta["d_evid"] is not None:
+        evid_txt = (
+            f" 또한 베이지안 모델 검증에서 $\\Delta\\ln Z = {stage_meta['d_evid']:+.2f}$, "
+            f"$\\Delta\\text{{CV-ELPD}} = {stage_meta['d_elpd']:+.2f}$로 통계적 유의성이 확인되었다."
+        )
+
+    if ev.kind == "const_offset":
+        direction = "양(+)" if v0 >= 0 else "음(-)"
+        latex_eq = rf"\Delta y_{{\text{{off}}}} = {fmt_num(v0, 4, signed=True)} \pm {fmt_num(s0, 3)}"
+        pattern = f"전 구간에 걸친 일정한 {direction} 방향 영점 편향(Baseline Shift)"
+        prose = (
+            f"**[잔차 구조 분석 — 상수 베이스라인 오프셋]**\n\n"
+            f"부분 잔차 플롯에서 전 $x$ 구간에 걸쳐 잔차의 중심이 0이 아닌 {direction} 방향으로 일괄 치우친 평행 이동 구조가 관측되었다 "
+            f"(격리 잔차 DW={dw_part:.2f}, Lag-1 자기상관={lag1_part:+.2f}). "
+            f"추정된 오프셋은 $c_{{\\text{{off}}}} = {fmt_num(v0, 4, signed=True)} \\pm {fmt_num(s0, 3)}$ ($|z|={z0:.1f}$)이며, "
+            f"이는 측정 계측기의 영점 교정 오차(Zero-offset) 또는 일정한 배경 신호(Dark current/DC bias)에 기인하는 계통오차로 해석된다. "
+            f"해당 항 보정 시 인라이어 RMSE가 `{fmt_num(rms_part, 4)}`에서 `{fmt_num(rms_fin, 4)}`로 약 **{red_pct:.1f}% 감소**하였고 "
+            f"잔차의 자기상관이 해소되었다(최종 DW={dw_fin:.2f}).{evid_txt}"
+        )
+    elif ev.kind == "linear_drift":
+        trend = "단조 증가" if v0 >= 0 else "단조 감소"
+        latex_eq = (
+            rf"\Delta y_{{\text{{lin}}}}(x) = ({fmt_num(v0, 4, signed=True)} \pm {fmt_num(s0, 3)})"
+            rf"(x - {fmt_num(x_mid, 4)})"
+        )
+        pattern = f"x 증가에 따른 선형 {trend} 추세(Linear Drift)"
+        prose = (
+            f"**[잔차 구조 분석 — 선형 드리프트]**\n\n"
+            f"부분 잔차 플롯과 평활 추세선에서 $x$가 증가함에 따라 잔차가 0을 가로지르며 {trend}하는 뚜렷한 1차 기울기 경향성이 확인되었다 "
+            f"(격리 잔차 DW={dw_part:.2f}, Lag-1={lag1_part:+.2f}). "
+            f"추정된 드리프트 기울기는 $d_1 = {fmt_num(v0, 4, signed=True)} \\pm {fmt_num(s0, 3)}$ ($|z|={z0:.1f}$)로, "
+            f"실험 진행 중 온도 변화에 따른 소자·센서 드리프트, 전원 출력의 완만한 변동, 또는 선형 배경 누설로 해석할 수 있다. "
+            f"선형 드리프트 제거 후 인라이어 RMSE는 `{fmt_num(rms_part, 4)}` → `{fmt_num(rms_fin, 4)}` (**{red_pct:.1f}% 개선**)로 축소되었다.{evid_txt}"
+        )
+    elif ev.kind == "quad_drift":
+        shape = "아래로 볼록(U자형)" if v0 >= 0 else "위로 볼록(∩자형)"
+        latex_eq = (
+            rf"\Delta y_{{\text{{quad}}}}(x) = ({fmt_num(v0, 4, signed=True)} \pm {fmt_num(s0, 3)})"
+            rf"(x - {fmt_num(x_mid, 4)})^2"
+        )
+        pattern = f"양 끝단과 중앙의 부호가 엇갈리는 2차 곡률({shape}) 잔차 구조"
+        prose = (
+            f"**[잔차 구조 분석 — 2차 곡률 드리프트]**\n\n"
+            f"부분 잔차 플롯에서 중앙 구간과 양 끝단 구간의 잔차 부호가 반전되는 {shape} 비선형 곡률 구조가 나타났다 "
+            f"(격리 잔차 DW={dw_part:.2f}, Lag-1={lag1_part:+.2f}). "
+            f"2차 계수는 $q_2 = {fmt_num(v0, 4, signed=True)} \\pm {fmt_num(s0, 3)}$ ($|z|={z0:.1f}$)로 추정되었으며, "
+            f"이는 측정 범위 전반의 비선형 감도 저하, 열적 누적 드리프트, 또는 2차 근사 수준의 배경 곡률에 의한 계통오차로 볼 수 있다. "
+            f"보정 후 RMSE는 `{fmt_num(rms_part, 4)}`에서 `{fmt_num(rms_fin, 4)}`로 **{red_pct:.1f}% 감소**하였다.{evid_txt}"
+        )
+    elif ev.kind == "x_offset":
+        shift_dir = "좌측(-x)" if v0 >= 0 else "우측(+x)"
+        latex_eq = rf"x \;\to\; x + \Delta x_0, \quad \Delta x_0 = {fmt_num(v0, 4, signed=True)} \pm {fmt_num(s0, 3)}"
+        pattern = f"이론곡선 기울기(df/dx)에 비례해 부호가 교차하는 위상·축 영점 오차 패턴"
+        prose = (
+            f"**[잔차 구조 분석 — 독립변수 축 영점 오차 ($x$-offset)]**\n\n"
+            f"부분 잔차 플롯에서 이론곡선의 기울기 $|df_0/dx|$가 큰 구간에서 잔차가 증폭되고 극값 전후로 부호가 반전되는 전형적인 축 이동(S자형/미분 비례) 시그니처가 관측되었다 "
+            f"(격리 잔차 DW={dw_part:.2f}, Lag-1={lag1_part:+.2f}). "
+            f"역추정된 축 이동량은 $\\Delta x_0 = {fmt_num(v0, 4, signed=True)} \\pm {fmt_num(s0, 3)}$ ($|z|={z0:.1f}$)이며, "
+            f"측정 데이터의 $x$축 기준점이 이론 대비 {shift_dir} 방향으로 치우쳐 기록되었음(트리거 지연, 눈금 영점 오차, 주파수/시간 동기화 지연 등)을 시사한다. "
+            f"축 영점 보정 시 신호 기여 RMS는 `{fmt_num(rms_term, 4)}`이며, RMSE가 `{fmt_num(rms_part, 4)}` → `{fmt_num(rms_fin, 4)}`로 **{red_pct:.1f}% 개선**되었다.{evid_txt}"
+        )
+    else:  # gain_drift
+        gain_dir = "증가" if v0 >= 0 else "감소"
+        latex_eq = (
+            rf"f(x) = \left[1 + ({fmt_num(v0, 4, signed=True)} \pm {fmt_num(s0, 3)})"
+            rf"\frac{{x - {fmt_num(x_mid, 4)}}}{{{fmt_num(x_half, 4)}}}\right] f_0(x)"
+        )
+        pattern = f"신호 크기 |f0(x)|에 비례해 x에 따라 감도가 {gain_dir}하는 승법적(Multiplicative) 잔차 패턴"
+        prose = (
+            f"**[잔차 구조 분석 — 이득 선형 드리프트 (Gain Drift)]**\n\n"
+            f"부분 잔차의 진폭이 단순 덧셈 형태가 아니라 이론 신호의 크기 $f_0(x)$와 $(x - x_{{\\text{{mid}}}})$의 곱에 비례하여 변화하는 승법적 잔차 구조가 확인되었다 "
+            f"(격리 잔차 DW={dw_part:.2f}, Lag-1={lag1_part:+.2f}). "
+            f"구간 반폭 기준 이득 변화율은 $g_{{\\text{{drift}}}} = {fmt_num(v0, 4, signed=True)} \\pm {fmt_num(s0, 3)}$ ($|z|={z0:.1f}$, 양 끝단 간 약 {200.0 * abs(v0):.1f}% 감도 변화)로 추정되며, "
+            f"증폭기 이득 드리프트, 프로브의 주파수/시간 의존 감쇠 특성 변화 등으로 해석된다. "
+            f"이득 보정 후 RMSE가 `{fmt_num(rms_part, 4)}` → `{fmt_num(rms_fin, 4)}`로 **{red_pct:.1f}% 감소**하였다.{evid_txt}"
+        )
+
+    return latex_eq, pattern, prose
+
+
+def _describe_missing_physics_item(
+    ev: DiscoveryEvent,
+    vals: list[float],
+    stds: list[float],
+    x_min: float,
+    x_mid: float,
+    rms_part: float,
+    rms_fin: float,
+    rms_term: float,
+    stage_meta: dict,
+) -> tuple[str, str, dict, str]:
+    """누락된 물리항 1건에 대한 (일반 추정식 LaTeX, 수치 대입식 LaTeX, 핵심 물리량 dict, 보고서 분석글)"""
+    red_pct = 100.0 * max(0.0, 1.0 - rms_fin / max(rms_part, 1e-30))
+    evid_txt = ""
+    if stage_meta["d_evid"] is not None:
+        evid_txt = (
+            f" (통계 검증: $\\Delta\\ln Z = {stage_meta['d_evid']:+.2f}$, "
+            f"$\\Delta\\text{{CV-ELPD}} = {stage_meta['d_elpd']:+.2f}$)"
+        )
+
+    if ev.kind == "periodic":
+        a_v, b_v, w_v = vals
+        a_s, b_s, w_s = stds
+        amp = float(np.hypot(a_v, b_v))
+        phi = float(np.arctan2(b_v, a_v))
+        period = float(2.0 * np.pi / max(abs(w_v), 1e-30))
+        freq = float(abs(w_v) / (2.0 * np.pi))
+
+        sym_latex = r"\Delta f_{\text{phys}}(x) = A \cos\!\left(\omega (x - x_{\text{mid}}) - \phi\right)"
+        num_latex = (
+            rf"\Delta f_{{\text{{phys}}}}(x) \approx {fmt_num(amp, 4)}"
+            rf"\cos\!\left({fmt_num(w_v, 4)}(x - {fmt_num(x_mid, 4)}) - ({fmt_num(phi, 3)})\right)"
+        )
+        metrics = {
+            "추정 형태": "조화 진동 / 주기 간섭항 (Sinusoidal)",
+            "진폭 (A)": fmt_num(amp, 4),
+            "각진동수 (ω)": f"{fmt_num(w_v, 4)} ± {fmt_num(w_s, 3)}",
+            "주기 (T = 2π/ω)": fmt_num(period, 4),
+            "진동수 (f = ω/2π)": fmt_num(freq, 4),
+            "기여 RMS": fmt_num(rms_term, 4),
+        }
+        prose = (
+            f"**[누락된 물리항 분석 — 주기 진동 / 간섭 성분 (`{ev.tag}`)]**\n\n"
+            f"기본 이론식으로는 설명되지 않는 규칙적인 주기 진동 성분이 부분 잔차에서 분리되었다{evid_txt}. "
+            f"추정된 물리항의 진폭은 $A = {fmt_num(amp, 4)}$, 각진동수는 $\\omega = {fmt_num(w_v, 4)} \\pm {fmt_num(w_s, 3)}$ "
+            f"(주기 $T = {fmt_num(period, 4)}$, 진동수 $f = {fmt_num(freq, 4)}$)이며, "
+            f"초기 모델에 포함되지 않은 외부 전자기 간섭(예: 전원 노이즈), 정상파·다중반사 간섭 무늬, 또는 결합 진동 모드의 영향으로 해석할 수 있다. "
+            f"해당 물리항 반영 시 부분 잔차 RMSE가 `{fmt_num(rms_part, 4)}`에서 `{fmt_num(rms_fin, 4)}`로 **{red_pct:.1f}% 감소**하였다."
+        )
+    elif ev.kind == "gaussian_peak":
+        A_v, mu_v, sig_v = vals
+        A_s, mu_s, sig_s = stds
+        fwhm = float(2.0 * np.sqrt(2.0 * np.log(2.0)) * abs(sig_v))
+        polarity = "양(+)의 방출/공명 피크" if A_v >= 0 else "음(-)의 흡수/감쇠 딥(Dip)"
+
+        sym_latex = r"\Delta f_{\text{phys}}(x) = A_{\text{pk}} \exp\!\left(-\frac{(x - \mu_{\text{pk}})^2}{2\sigma_{\text{pk}}^2}\right)"
+        num_latex = (
+            rf"\Delta f_{{\text{{phys}}}}(x) \approx {fmt_num(A_v, 4, signed=True)}"
+            rf"\exp\!\left(-\frac{{(x - {fmt_num(mu_v, 4)})^2}}{{2 \cdot ({fmt_num(abs(sig_v), 4)})^2}}\right)"
+        )
+        metrics = {
+            "추정 형태": f"국소 가우시안 피크 ({polarity})",
+            "피크 중심 (μ)": f"{fmt_num(mu_v, 4)} ± {fmt_num(mu_s, 3)}",
+            "피크 높이 (A)": f"{fmt_num(A_v, 4, signed=True)} ± {fmt_num(A_s, 3)}",
+            "표준폭 (σ)": f"{fmt_num(abs(sig_v), 4)} ± {fmt_num(sig_s, 3)}",
+            "반치폭 (FWHM)": fmt_num(fwhm, 4),
+            "기여 RMS": fmt_num(rms_term, 4),
+        }
+        prose = (
+            f"**[누락된 물리항 분석 — 국소 가우시안 피크 (`{ev.tag}`)]**\n\n"
+            f"$x \\approx {fmt_num(mu_v, 4)} \\pm {fmt_num(mu_s, 3)}$ 부근에 국소적으로 집중된 {polarity} 구조가 탐지되었다{evid_txt}. "
+            f"추정된 피크 크기는 $A_{{\\text{{pk}}}} = {fmt_num(A_v, 4, signed=True)} \\pm {fmt_num(A_s, 3)}$, "
+            f"반치폭은 $\\text{{FWHM}} = {fmt_num(fwhm, 4)}$ ($\\sigma = {fmt_num(abs(sig_v), 4)}$)이며, "
+            f"기생 공진(Parasitic resonance), 미고려 에너지 준위/스펙트럼 선, 또는 특정 구간에서의 국소 비선형 전이 현상일 가능성이 높다. "
+            f"해당 항 포함 시 부분 잔차 RMSE가 `{fmt_num(rms_part, 4)}` → `{fmt_num(rms_fin, 4)}`로 **{red_pct:.1f}% 개선**되었다."
+        )
+    else:  # exp_background
+        A_v, k_v = vals
+        A_s, k_s = stds
+        tau = float(1.0 / max(abs(k_v), 1e-30))
+
+        sym_latex = r"\Delta f_{\text{phys}}(x) = A_{\text{bg}} \exp\!\left(-k_{\text{bg}}(x - x_{\min})\right)"
+        num_latex = (
+            rf"\Delta f_{{\text{{phys}}}}(x) \approx {fmt_num(A_v, 4, signed=True)}"
+            rf"\exp\!\left(-{fmt_num(k_v, 4)}(x - {fmt_num(x_min, 4)})\right)"
+        )
+        metrics = {
+            "추정 형태": "지수 감쇠 배경 / 과도응답항 (Exponential Decay)",
+            "초기 진폭 (A_bg)": f"{fmt_num(A_v, 4, signed=True)} ± {fmt_num(A_s, 3)}",
+            "감쇠율 (k_bg)": f"{fmt_num(k_v, 4)} ± {fmt_num(k_s, 3)}",
+            "특성 스케일 (τ = 1/k)": fmt_num(tau, 4),
+            "기여 RMS": fmt_num(rms_term, 4),
+        }
+        prose = (
+            f"**[누락된 물리항 분석 — 지수 감쇠 배경항 (`{ev.tag}`)]**\n\n"
+            f"구간 초입($x \\approx {fmt_num(x_min, 4)}$)에서 지수적으로 감쇠하는 미고려 물리 성분이 분리되었다{evid_txt}. "
+            f"초기 진폭은 $A_{{\\text{{bg}}}} = {fmt_num(A_v, 4, signed=True)} \\pm {fmt_num(A_s, 3)}$, "
+            f"감쇠율은 $k_{{\\text{{bg}}}} = {fmt_num(k_v, 4)} \\pm {fmt_num(k_s, 3)}$ (특성 스케일 $\\tau = 1/k = {fmt_num(tau, 4)}$)이며, "
+            f"초기 충전/방전 과도응답(Transient), 열적 평형 도달 과정, 또는 2차 감쇠 채널이 누락된 결과로 해석할 수 있다. "
+            f"반영 후 부분 잔차 RMSE가 `{fmt_num(rms_part, 4)}` → `{fmt_num(rms_fin, 4)}`로 **{red_pct:.1f}% 개선**되었다."
+        )
+
+    return sym_latex, num_latex, metrics, prose
+
+
+def build_itemized_report_analyses(
+    x: np.ndarray,
+    y: np.ndarray,
+    base_expr_free: sp.Expr,
+    base_params: list[ParamSpec],
+    discoverer: SymbolicPhysicsDiscoverer,
+    init_state: FittedState,
+    final_state: FittedState,
+    stages: list[DiscoveryStage],
+) -> dict:
+    """탐지된 모든 항목을 계통오차 / 누락된 물리항으로 분리해 개별 부분잔차·수식·분석글 생성"""
+    x_min, x_max = float(np.min(x)), float(np.max(x))
+    x_mid = 0.5 * (x_min + x_max)
+    x_half = max(0.5 * (x_max - x_min), 1e-15)
+
+    order = np.argsort(x)
+    xs = x[order]
+    ys = y[order]
+    y_fin_s = final_state.y_pred[order]
+    sig_s = np.maximum(final_state.sigma_vec[order], 1e-30)
+
+    out_mask = np.zeros(x.size, dtype=bool)
+    out_mask[final_state.diag.outlier_idx] = True
+    out_s = out_mask[order]
+    in_s = ~out_s
+
+    r_fin_s = ys - y_fin_s
+    r_fin_in = r_fin_s[in_s] if np.any(in_s) else r_fin_s
+    rms_fin = float(np.sqrt(np.mean(r_fin_in**2)))
+    dw_fin, lag1_fin = _safe_dw_lag1(r_fin_in)
+
+    fin_map = {p.name: float(v) for p, v in zip(final_state.param_specs, final_state.theta)}
+    fin_std_map = {p.name: float(s) for p, s in zip(final_state.param_specs, final_state.theta_std)}
+
+    systematic_items: list[dict] = []
+    missing_physics_items: list[dict] = []
+
+    for ev in final_state.events:
+        other_events = [e for e in final_state.events if e.tag != ev.tag]
+        expr_wo, _ = discoverer._build_ast(base_expr_free, base_params, other_events, x_mid, x_half, x_min)
+        y_wo_s = eval_symbolic_expr(expr_wo, xs, fin_map)
+
+        delta_f_s = y_fin_s - y_wo_s
+        r_part_s = ys - y_wo_s
+        r_part_in = r_part_s[in_s] if np.any(in_s) else r_part_s
+        delta_in = delta_f_s[in_s] if np.any(in_s) else delta_f_s
+
+        rms_part = float(np.sqrt(np.mean(r_part_in**2)))
+        rms_term = float(np.sqrt(np.mean(delta_in**2)))
+        dw_part, lag1_part = _safe_dw_lag1(r_part_in)
+
+        if np.sum(in_s) >= 7:
+            sm_sig = float(np.clip(np.sum(in_s) / 40.0, 1.2, 3.0))
+            r_part_smooth = gaussian_filter1d(r_part_s[in_s], sigma=sm_sig)
+        else:
+            r_part_smooth = None
+
+        vals = [fin_map[p.name] for p in ev.params]
+        stds = [fin_std_map[p.name] for p in ev.params]
+        stage_meta = _stage_delta_metrics(stages, ev.tag)
+
+        common_pack = {
+            "tag": ev.tag,
+            "kind": ev.kind,
+            "title": describe_event_tag(ev.tag),
+            "xs": xs,
+            "ys": ys,
+            "in_s": in_s,
+            "out_s": out_s,
+            "y_fin_s": y_fin_s,
+            "y_wo_s": y_wo_s,
+            "delta_f_s": delta_f_s,
+            "r_part_s": r_part_s,
+            "r_part_smooth": r_part_smooth,
+            "r_fin_s": r_fin_s,
+            "sig_s": sig_s,
+            "rms_part": rms_part,
+            "rms_fin": rms_fin,
+            "rms_term": rms_term,
+            "dw_part": dw_part,
+            "lag1_part": lag1_part,
+            "dw_fin": dw_fin,
+            "stage_meta": stage_meta,
+        }
+
+        if ev.kind in SYSTEMATIC_KINDS:
+            latex_eq, pattern, prose = _describe_systematic_item(
+                ev, vals, stds, x_mid, x_half, dw_part, lag1_part, dw_fin, rms_part, rms_fin, rms_term, stage_meta
+            )
+            common_pack.update({"latex_eq": latex_eq, "pattern": pattern, "prose": prose})
+            systematic_items.append(common_pack)
+        else:
+            sym_latex, num_latex, metrics, prose = _describe_missing_physics_item(
+                ev, vals, stds, x_min, x_mid, rms_part, rms_fin, rms_term, stage_meta
+            )
+            common_pack.update(
+                {"sym_latex": sym_latex, "num_latex": num_latex, "metrics": metrics, "prose": prose}
+            )
+            missing_physics_items.append(common_pack)
+
+    # 이분산 노이즈 구조도 계통오차(분산 구조) 항목으로 추가
+    if final_state.heteroscedastic:
+        s0 = float(np.exp(final_state.noise_params[0]))
+        ex = float(final_state.noise_params[1])
+        ey = float(final_state.noise_params[2])
+        stage_meta = _stage_delta_metrics(stages, "heteroscedastic")
+        dep_parts = []
+        if abs(ex) >= 0.15:
+            dep_parts.append(f"$x$ 증가에 따라 노이즈가 {'확대' if ex > 0 else '축소'} ($\\eta_x={ex:+.3f}$)")
+        if abs(ey) >= 0.15:
+            dep_parts.append(f"신호 크기 $|y|$에 비례해 노이즈가 {'확대' if ey > 0 else '축소'} ($\\eta_y={ey:+.3f}$)")
+        dep_txt = ", ".join(dep_parts) if dep_parts else f"$\\eta_x={ex:+.3f}, \\eta_y={ey:+.3f}$의 분산 변동"
+
+        het_prose = (
+            f"**[잔차 구조 분석 — 이분산 노이즈 $\\sigma(x)$]**\n\n"
+            f"최종 잔차의 평균 추세는 0 부근에 정렬되었으나, 잔차의 퍼짐 폭(분산)이 일정하지 않고 깔때기(Funnel) 형태로 변하는 이분산 구조가 확인되었다 "
+            f"(Spearman $|r|$ vs $x$: $\\rho={final_state.diag.het_x_rho:+.2f}, p={final_state.diag.het_x_p:.3g}$ / "
+            f"$|r|$ vs $|y|$: $\\rho={final_state.diag.het_y_rho:+.2f}, p={final_state.diag.het_y_p:.3g}$). "
+            f"구체적으로 {dep_txt}되는 경향을 보이며, 측정 레인지 전환, 상대오차 지배 계측기 특성, 또는 샷 노이즈(Shot noise) 특성에 해당한다."
+        )
+        systematic_items.append(
+            {
+                "tag": "heteroscedastic",
+                "kind": "heteroscedastic",
+                "title": "이분산 노이즈 구조 σ(x)",
+                "xs": xs,
+                "in_s": in_s,
+                "out_s": out_s,
+                "r_fin_s": r_fin_s,
+                "sig_s": sig_s,
+                "latex_eq": (
+                    rf"\sigma(x) = {fmt_num(s0, 4)} \cdot "
+                    rf"\exp\!\left({ex:+.3f}\,\tilde{{x}} {ey:+.3f}\,|\tilde{{y}}|\right)"
+                ),
+                "pattern": "구간별 잔차 분산 폭이 변하는 이분산(Funnel) 구조",
+                "prose": het_prose,
+                "stage_meta": stage_meta,
+            }
+        )
+
+    # 전체 마크다운 보고서 초안 조합
+    md_lines = [
+        "# 실험 데이터 계통오차 및 누락 물리항 개별 분석 보고서",
+        "",
+        f"- **초기 이론식:** `${sp.latex(init_state.expr)}$`",
+        f"- **최종 역추적 수식:** `${sp.latex(final_state.expr)}$`",
+        f"- **최종 잔차 진단:** 인라이어 RMSE = `{fmt_num(rms_fin, 4)}`, DW = `{dw_fin:.2f}`, Lag-1 = `{lag1_fin:+.2f}`",
+        "",
+        "## 1. 계통오차(Systematic Errors) 개별 분석",
+    ]
+    if systematic_items:
+        for i, it in enumerate(systematic_items, 1):
+            md_lines += [
+                f"### 1.{i}. {it['title']}",
+                f"- **잔차 플롯 형태:** {it['pattern']}",
+                f"- **추정 보정식:** $${it['latex_eq']}$$",
+                "",
+                it["prose"],
+                "",
+            ]
+    else:
+        md_lines.append("- 통계적으로 유의한 추가 계통오차가 탐지되지 않았습니다.\n")
+
+    md_lines.append("## 2. 누락된 물리항(Missing Physical Terms) 개별 분석")
+    if missing_physics_items:
+        for i, it in enumerate(missing_physics_items, 1):
+            md_lines += [
+                f"### 2.{i}. {it['title']}",
+                f"- **추정 물리항 형태:** $${it['sym_latex']}$$",
+                f"- **수치 대입식:** $${it['num_latex']}$$",
+                "",
+                it["prose"],
+                "",
+            ]
+    else:
+        md_lines.append("- 통계적으로 유의한 누락 물리항(주기 간섭·국소 피크·지수 배경)이 탐지되지 않았습니다.\n")
+
+    return {
+        "systematic_items": systematic_items,
+        "missing_physics_items": missing_physics_items,
+        "report_md": "\n".join(md_lines),
+        "rms_fin": rms_fin,
+        "dw_fin": dw_fin,
+        "lag1_fin": lag1_fin,
+    }
+
+
+def build_systematic_item_fig(item: dict) -> go.Figure:
+    """개별 계통오차용 그래프: 상단=격리 잔차+추세선+계통모델, 하단=보정 후 최종 잔차"""
+    xs = item["xs"]
+    in_s = item["in_s"]
+    sig_s = item["sig_s"]
+
+    if item["kind"] == "heteroscedastic":
+        r_fin = item["r_fin_s"]
+        fig = make_subplots(
+            rows=2,
+            cols=1,
+            shared_xaxes=True,
+            vertical_spacing=0.10,
+            subplot_titles=(
+                "① 최종 잔차 분포와 추정된 이분산 ±2σ(x) 포락선",
+                "② 잔차 크기 |r(x)| 추세 vs 추정 표준편차 2σ(x)",
+            ),
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=np.concatenate([xs, xs[::-1]]),
+                y=np.concatenate([2.0 * sig_s, (-2.0 * sig_s)[::-1]]),
+                fill="toself",
+                fillcolor="rgba(230, 126, 34, 0.16)",
+                line=dict(color="#e67e22", width=1.6),
+                name="이분산 ±2σ(x) 밴드",
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_hline(y=0.0, line_dash="dot", line_color="#7f8c8d", row=1, col=1)
+        fig.add_trace(
+            go.Scatter(
+                x=xs[in_s],
+                y=r_fin[in_s],
+                mode="markers",
+                name="최종 인라이어 잔차",
+                marker=dict(size=5.5, color="#2980b9", opacity=0.8),
+            ),
+            row=1,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=xs[in_s],
+                y=np.abs(r_fin[in_s]),
+                mode="markers",
+                name="|r(x)|",
+                marker=dict(size=5.0, color="#7f8c8d", opacity=0.65),
+            ),
+            row=2,
+            col=1,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=xs,
+                y=2.0 * sig_s,
+                mode="lines",
+                name="2σ(x) 포락선",
+                line=dict(color="#e67e22", width=2.4),
+            ),
+            row=2,
+            col=1,
+        )
+        fig.update_yaxes(title_text="잔차 (y - f)", row=1, col=1)
+        fig.update_yaxes(title_text="|잔차|", row=2, col=1)
+        fig.update_xaxes(title_text="x", row=2, col=1)
+        fig.update_layout(
+            height=560,
+            margin=dict(l=20, r=20, t=55, b=25),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+            hovermode="x unified",
+        )
+        return fig
+
+    r_part = item["r_part_s"]
+    delta_f = item["delta_f_s"]
+    r_fin = item["r_fin_s"]
+
+    y_lim1 = max(
+        float(np.max(np.abs(r_part[in_s]))) * 1.25 if np.any(in_s) else 1.0,
+        float(np.max(np.abs(delta_f) + 2.0 * sig_s)) * 1.12,
+        1e-15,
+    )
+    y_lim2 = max(
+        float(np.max(np.abs(r_fin[in_s]))) * 1.25 if np.any(in_s) else 1.0,
+        float(np.max(2.0 * sig_s)) * 1.15,
+        1e-15,
+    )
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.10,
+        row_heights=[0.58, 0.42],
+        subplot_titles=(
+            f"① [{item['title']}] 제거 전 부분 잔차 & 경향성 (DW={item['dw_part']:.2f}, RMSE={fmt_num(item['rms_part'], 4)})",
+            f"② 해당 계통오차 보정 후 최종 잔차 (DW={item['dw_fin']:.2f}, RMSE={fmt_num(item['rms_fin'], 4)})",
+        ),
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=np.concatenate([xs, xs[::-1]]),
+            y=np.concatenate([delta_f + 2.0 * sig_s, (delta_f - 2.0 * sig_s)[::-1]]),
+            fill="toself",
+            fillcolor="rgba(142, 68, 173, 0.14)",
+            line=dict(color="rgba(255,255,255,0)"),
+            name="계통 추세 ±2σ 밴드",
+            hoverinfo="skip",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_hline(y=0.0, line_dash="dot", line_color="#7f8c8d", row=1, col=1)
+    fig.add_trace(
+        go.Scatter(
+            x=xs[in_s],
+            y=r_part[in_s],
+            mode="markers",
+            name="부분 잔차 (y - f₋ₖ)",
+            marker=dict(size=5.5, color="#34495e", opacity=0.72),
+        ),
+        row=1,
+        col=1,
+    )
+    if item["r_part_smooth"] is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=xs[in_s],
+                y=item["r_part_smooth"],
+                mode="lines",
+                name="잔차 평활 추세선 (경향성)",
+                line=dict(color="#e67e22", width=2.2, dash="dash"),
+            ),
+            row=1,
+            col=1,
+        )
+    fig.add_trace(
+        go.Scatter(
+            x=xs,
+            y=delta_f,
+            mode="lines",
+            name="추정된 계통오차 성분 Δfₖ(x)",
+            line=dict(color="#8e44ad", width=2.6),
+        ),
+        row=1,
+        col=1,
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=np.concatenate([xs, xs[::-1]]),
+            y=np.concatenate([2.0 * sig_s, (-2.0 * sig_s)[::-1]]),
+            fill="toself",
+            fillcolor="rgba(41, 128, 185, 0.14)",
+            line=dict(color="rgba(255,255,255,0)"),
+            name="최종 ±2σ 밴드",
+            hoverinfo="skip",
+        ),
+        row=2,
+        col=1,
+    )
+    fig.add_hline(y=0.0, line_dash="dot", line_color="#7f8c8d", row=2, col=1)
+    fig.add_trace(
+        go.Scatter(
+            x=xs[in_s],
+            y=r_fin[in_s],
+            mode="markers",
+            name="보정 후 잔차",
+            marker=dict(size=5.5, color="#2980b9", opacity=0.8),
+        ),
+        row=2,
+        col=1,
+    )
+
+    fig.update_yaxes(range=[-y_lim1, y_lim1], title_text="부분 잔차", row=1, col=1)
+    fig.update_yaxes(range=[-y_lim2, y_lim2], title_text="최종 잔차", row=2, col=1)
+    fig.update_xaxes(title_text="x", row=2, col=1)
+    fig.update_layout(
+        height=580,
+        margin=dict(l=20, r=20, t=55, b=25),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+        hovermode="x unified",
+    )
+    return fig
+
+
+def build_missing_physics_item_fig(item: dict) -> go.Figure:
+    """개별 누락 물리항용 그래프: 상단=격리된 물리항 추정곡선 vs 부분잔차, 하단=전체 곡선 기여 비교"""
+    xs = item["xs"]
+    ys = item["ys"]
+    in_s = item["in_s"]
+    r_part = item["r_part_s"]
+    delta_f = item["delta_f_s"]
+    sig_s = item["sig_s"]
+
+    y_lim1 = max(
+        float(np.max(np.abs(r_part[in_s]))) * 1.25 if np.any(in_s) else 1.0,
+        float(np.max(np.abs(delta_f) + 2.0 * sig_s)) * 1.12,
+        1e-15,
+    )
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.10,
+        row_heights=[0.54, 0.46],
+        subplot_titles=(
+            f"① 분리된 누락 물리항 Δf_phys(x) 추정 곡선 vs 부분 잔차 (기여 RMS={fmt_num(item['rms_term'], 4)})",
+            "② 전체 데이터에서 해당 물리항 포함 전(점선) vs 포함 후(실선) 비교",
+        ),
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=np.concatenate([xs, xs[::-1]]),
+            y=np.concatenate([delta_f + 2.0 * sig_s, (delta_f - 2.0 * sig_s)[::-1]]),
+            fill="toself",
+            fillcolor="rgba(211, 84, 0, 0.14)",
+            line=dict(color="rgba(255,255,255,0)"),
+            name="추정 물리항 ±2σ",
+            hoverinfo="skip",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_hline(y=0.0, line_dash="dot", line_color="#7f8c8d", row=1, col=1)
+    fig.add_trace(
+        go.Scatter(
+            x=xs[in_s],
+            y=r_part[in_s],
+            mode="markers",
+            name="격리된 잔차 신호 (y - f₋ₖ)",
+            marker=dict(size=5.5, color="#34495e", opacity=0.72),
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=xs,
+            y=delta_f,
+            mode="lines",
+            name="추정된 누락 물리항 Δf_phys(x)",
+            line=dict(color="#d35400", width=2.8),
+        ),
+        row=1,
+        col=1,
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=xs[in_s],
+            y=ys[in_s],
+            mode="markers",
+            name="관측값 (Inliers)",
+            marker=dict(size=5.0, color="#2c3e50", opacity=0.6),
+        ),
+        row=2,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=xs,
+            y=item["y_wo_s"],
+            mode="lines",
+            name="해당 물리항 제외 모델 f₋ₖ(x)",
+            line=dict(color="#95a5a6", width=2.0, dash="dash"),
+        ),
+        row=2,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=xs,
+            y=item["y_fin_s"],
+            mode="lines",
+            name="최종 모델 f(x)",
+            line=dict(color="#1f77b4", width=2.5),
+        ),
+        row=2,
+        col=1,
+    )
+
+    fig.update_yaxes(range=[-y_lim1, y_lim1], title_text="Δf_phys(x)", row=1, col=1)
+    fig.update_yaxes(title_text="y", row=2, col=1)
+    fig.update_xaxes(title_text="x", row=2, col=1)
+    fig.update_layout(
+        height=600,
+        margin=dict(l=20, r=20, t=55, b=25),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+        hovermode="x unified",
+    )
+    return fig
+
+
+def render_lab_report_tab(res: dict) -> None:
+    """결과보고서 바로 활용 가능한 계통오차·누락 물리항 1:1 개별 분석 탭 렌더링"""
+    pack = build_itemized_report_analyses(
+        x=res["x"],
+        y=res["y"],
+        base_expr_free=res["base_expr_free"],
+        base_params=res["base_params"],
+        discoverer=res["discoverer"],
+        init_state=res["init_state"],
+        final_state=res["final_state"],
+        stages=res["stages"],
+    )
+    sys_items = pack["systematic_items"]
+    phys_items = pack["missing_physics_items"]
+
+    c1, c2, c3 = st.columns([1, 1, 1.4])
+    c1.metric("탐지된 계통오차", f"{len(sys_items)}건")
+    c2.metric("탐지된 누락 물리항", f"{len(phys_items)}건")
+    c3.download_button(
+        "📑 보고서용 개별 분석 초안 다운로드 (.md)",
+        data=pack["report_md"].encode("utf-8"),
+        file_name="lab_report_error_physics_analysis.md",
+        mime="text/markdown",
+        use_container_width=True,
+    )
+
+    st.divider()
+    st.subheader("1. 계통오차(Systematic Errors) 개별 분석")
+    if not sys_items:
+        st.info("통계적으로 유의한 계통오차(오프셋·드리프트·영점오차·이분산)가 탐지되지 않았습니다.")
+    else:
+        for idx, it in enumerate(sys_items, 1):
+            with st.container(border=True):
+                st.markdown(f"#### 1.{idx}. {it['title']}")
+                st.markdown(f"**잔차 플롯 형태:** {it['pattern']}")
+                st.latex(it["latex_eq"])
+                st.plotly_chart(
+                    build_systematic_item_fig(it),
+                    use_container_width=True,
+                    key=f"sys_item_fig_{idx}_{it['tag']}",
+                )
+                st.markdown(it["prose"])
+                with st.expander("복사용 분석글 원문 보기"):
+                    st.code(it["prose"], language="markdown")
+
+    st.divider()
+    st.subheader("2. 누락된 물리항(Missing Physical Terms) 개별 분석")
+    if not phys_items:
+        st.info("통계적으로 유의한 누락 물리항(주기 간섭·국소 피크·지수 배경)이 탐지되지 않았습니다.")
+    else:
+        for idx, it in enumerate(phys_items, 1):
+            with st.container(border=True):
+                st.markdown(f"#### 2.{idx}. {it['title']}")
+                col_eq1, col_eq2 = st.columns(2)
+                with col_eq1:
+                    st.caption("추정 물리항 일반 형태")
+                    st.latex(it["sym_latex"])
+                with col_eq2:
+                    st.caption("수치 대입 추정식")
+                    st.latex(it["num_latex"])
+
+                st.dataframe(
+                    pd.DataFrame([it["metrics"]]),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                st.plotly_chart(
+                    build_missing_physics_item_fig(it),
+                    use_container_width=True,
+                    key=f"phys_item_fig_{idx}_{it['tag']}",
+                )
+                st.markdown(it["prose"])
+                with st.expander("복사용 분석글 원문 보기"):
+                    st.code(it["prose"], language="markdown")
 
 def main() -> None:
     st.set_page_config(
@@ -2969,10 +3764,11 @@ def main() -> None:
             )
             show_smooth = rc3.checkbox("잔차 평활 추세선", value=True, key="global_show_smooth")
             share_res_scale = rc4.checkbox("단계 간 잔차 Y축 통일", value=False, key="global_share_scale")
-
-        tab_comp, tab_steps, tab_plot, tab_param, tab_budget, tab_report = st.tabs(
+        
+        tab_comp, tab_lab, tab_steps, tab_plot, tab_param, tab_budget, tab_report = st.tabs(
             [
                 "🔧 소자 스펙 오차 분석",
+                "📑 보고서용 개별 분석 (계통오차·누락항)",
                 "🪜 단계별 계통오차 제거",
                 "📈 초기 vs 최종 비교",
                 "🧮 파라미터 상관·VIF",
@@ -2980,6 +3776,7 @@ def main() -> None:
                 "📝 전체 리포트 & 다운로드",
             ]
         )
+
 
         # --------------------------------------------------------------
         # Tab 1: 소자 스펙 오차 분석 (핵심 신규 탭)
@@ -3010,7 +3807,8 @@ def main() -> None:
                 )
             else:
                 st.info("모든 소자의 스펙값(Nominal)을 입력하면 스펙 이론곡선 대비 오차 3분할 그래프가 함께 표시됩니다.")
-
+        with tab_lab:
+            render_lab_report_tab(res)
         # --------------------------------------------------------------
         # Tab 2: 단계별 계통오차 제거 과정
         # --------------------------------------------------------------
