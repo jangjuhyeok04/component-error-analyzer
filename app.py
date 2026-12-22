@@ -901,8 +901,7 @@ class SymbolicPhysicsDiscoverer:
                 )
             )
 
-        if "gain_drift" not in existing_kinds:
-            if "drag_quad" not in existing_kinds and "drag_linear" not in existing_kinds:
+        if "drag_quad" not in existing_kinds and "drag_linear" not in existing_kinds:
             ord_i = np.argsort(xi)
             yp_i = state.y_pred[inlier][ord_i]
             if yp_i.size > 2 and float(np.max(np.abs(yp_i - yp_i[0]))) > 0.25 * y_scale:
@@ -920,6 +919,8 @@ class SymbolicPhysicsDiscoverer:
                         params=[ParamSpec("k_dl", (0.05, 8.0), init=1.0, origin="drag_linear")],
                     )
                 )
+
+        if "gain_drift" not in existing_kinds:
             g_reg = ((xi - x_mid) / x_half) * state.y_pred[inlier]
             g_init = float(np.clip(np.dot(ri, g_reg) / (np.dot(g_reg, g_reg) + 1e-30), -0.8, 0.8))
             proposals.append(
@@ -1089,7 +1090,7 @@ class SymbolicPhysicsDiscoverer:
             for rd in range(1, self.max_rounds + 1):
                 if progress_callback is not None:
                     progress_callback(f"Round {rd}/{self.max_rounds}: 숨겨진 외부 계통오차 후보 검증 중...")
-               proposals = self._propose_events(cur_state, x, y, rd)
+                proposals = self._propose_events(cur_state, x, y, rd)
                 passed_cands: list[tuple[DiscoveryEvent, FittedState, float]] = []
 
                 for ev in proposals:
@@ -2597,7 +2598,7 @@ def _make_spec_df(param_names: list[str], preset_key: str | None = None, existin
 # Lab-Report Ready Individual Analysis (Systematic Errors vs Missing Physics)
 # ======================================================================
 SYSTEMATIC_KINDS = {"x_offset", "const_offset", "linear_drift", "quad_drift", "gain_drift"}
-MISSING_PHYSICS_KINDS = {"periodic", "gaussian_peak", "exp_background"}
+MISSING_PHYSICS_KINDS = {"periodic", "gaussian_peak", "exp_background", "drag_quad", "drag_linear"}
 
 
 def _safe_dw_lag1(r_in: np.ndarray) -> tuple[float, float]:
@@ -2860,10 +2861,7 @@ def _describe_missing_physics_item(
             f"저속 유체 내 스토크스 저항($F_d = -bv$) 또는 선형 마찰·점성 감쇠가 초기 이론식에서 누락되었음을 시사한다. "
             f"반영 후 부분 잔차 RMSE가 `{fmt_num(rms_part, 4)}` → `{fmt_num(rms_fin, 4)}`로 **{red_pct:.1f}% 개선**되었다."
         )
-    else:  # exp_background
-        A_v, k_v = vals
-        A_s, k_s = stds
-        )
+    
     else:  # exp_background
         A_v, k_v = vals
         A_s, k_s = stds
