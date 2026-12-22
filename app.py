@@ -212,6 +212,10 @@ def describe_event_tag(tag: str | None) -> str:
         return f"국소 가우시안 피크 ({tag})"
     if tag == "exp_background":
         return "지수 감쇠 배경항"
+    if tag == "drag_quad":
+        return "2차 비선형 항력·공기저항 감쇠 (F_d ∝ v²)"
+    if tag == "drag_linear":
+        return "1차 점성 항력·공기저항 감쇠 (F_d ∝ v)"
     if tag == "heteroscedastic":
         return "이분산 노이즈 구조 σ(x) 반영"
     return tag
@@ -288,6 +292,7 @@ class SymbolicPhysicsDiscoverer:
         xm = sp.Float(x_mid)
         xh = sp.Float(x_half)
         x0 = sp.Float(x_min)
+        x_span = sp.Float(2.0 * x_half)
 
         for ev in events:
             all_params.extend(ev.params)
@@ -297,6 +302,21 @@ class SymbolicPhysicsDiscoverer:
                 cur_base = cur_base.subs(x, x + syms[0])
             elif ev.kind == "gain_drift":
                 mult_expr = mult_expr * (1 + syms[0] * (x - xm) / xh)
+            elif ev.kind == "drag_quad":
+                # 2차 비선형 항력(F_d ∝ v^2) 감쇠 인자: 2*ln(cosh(s))/s^2
+                k_s = syms[0]
+                u = (x - x0) / x_span
+                s = sp.sqrt((k_s * u) ** 2 + sp.Float(1e-6))
+                f0_at_x0 = cur_base.subs(x, x0)
+                log_cosh_s = s + sp.log((1 + sp.exp(-2 * s)) / 2)
+                cur_base = f0_at_x0 + (cur_base - f0_at_x0) * (2 * log_cosh_s / (s ** 2))
+            elif ev.kind == "drag_linear":
+                # 1차 점성 항력(F_d ∝ v) 감쇠 인자: 2*(s - 1 + exp(-s))/s^2
+                k_s = syms[0]
+                u = (x - x0) / x_span
+                s = sp.sqrt((k_s * u) ** 2 + sp.Float(1e-6))
+                f0_at_x0 = cur_base.subs(x, x0)
+                cur_base = f0_at_x0 + (cur_base - f0_at_x0) * (2 * (s - 1 + sp.exp(-s)) / (s ** 2))
             elif ev.kind == "const_offset":
                 add_terms.append(syms[0])
             elif ev.kind == "linear_drift":
@@ -882,6 +902,24 @@ class SymbolicPhysicsDiscoverer:
             )
 
         if "gain_drift" not in existing_kinds:
+            if "drag_quad" not in existing_kinds and "drag_linear" not in existing_kinds:
+            ord_i = np.argsort(xi)
+            yp_i = state.y_pred[inlier][ord_i]
+            if yp_i.size > 2 and float(np.max(np.abs(yp_i - yp_i[0]))) > 0.25 * y_scale:
+                proposals.append(
+                    DiscoveryEvent(
+                        tag="drag_quad",
+                        kind="drag_quad",
+                        params=[ParamSpec("k_dq", (0.05, 8.0), init=1.0, origin="drag_quad")],
+                    )
+                )
+                proposals.append(
+                    DiscoveryEvent(
+                        tag="drag_linear",
+                        kind="drag_linear",
+                        params=[ParamSpec("k_dl", (0.05, 8.0), init=1.0, origin="drag_linear")],
+                    )
+                )
             g_reg = ((xi - x_mid) / x_half) * state.y_pred[inlier]
             g_init = float(np.clip(np.dot(ri, g_reg) / (np.dot(g_reg, g_reg) + 1e-30), -0.8, 0.8))
             proposals.append(
@@ -1051,8 +1089,8 @@ class SymbolicPhysicsDiscoverer:
             for rd in range(1, self.max_rounds + 1):
                 if progress_callback is not None:
                     progress_callback(f"Round {rd}/{self.max_rounds}: 숨겨진 외부 계통오차 후보 검증 중...")
-                proposals = self._propose_events(cur_state, x, y, rd)
-                best_cand: tuple[DiscoveryEvent, FittedState, float] | None = None
+               proposals = self._propose_events(cur_state, x, y, rd)
+                passed_cands: list[tuple[DiscoveryEvent, FittedState, float]] = []
 
                 for ev in proposals:
                     cand_events = cur_state.events + [ev]
@@ -1082,23 +1120,43 @@ class SymbolicPhysicsDiscoverer:
                     else:
                         max_new_corr = 0.0
 
+                    # 항력 감쇠항은 짧은 구간에서 기본 가속도/기울기 파라미터와 물리적으로 결합하므로 상관 상한 완화
+                    corr_limit = (
+                        max(self.max_param_corr, 0.99)
+                        if ev.kind in {"drag_quad", "drag_linear"}
+                        else self.max_param_corr
+                    )
+
                     passed = (
                         (d_evid >= self.min_delta_evidence)
                         and (d_elpd >= self.min_delta_elpd)
-                        and (max_new_corr <= self.max_param_corr)
+                        and (max_new_corr <= corr_limit)
                         and (deff_gain_ratio >= self.min_deff_ratio)
                     )
 
                     if passed:
-                        score = d_evid + d_elpd
-                        if best_cand is None or score > best_cand[2]:
-                            best_cand = (ev, cand_state, score)
+                        passed_cands.append((ev, cand_state, d_evid + d_elpd))
 
-                if best_cand is None:
-                    log_step(f"[Round {rd}] 추가 계통오차 항 채택 없음 -> 구조 탐색 종료")
+                if not passed_cands:
+                    log_step(f"[Round {rd}] 추가 계통오차/물리항 채택 없음 -> 구조 탐색 종료")
                     break
 
-                ev_win, win_state, _ = best_cand
+                passed_cands.sort(key=lambda item: item[2], reverse=True)
+                ev_win, win_state, win_score = passed_cands[0]
+
+                # 서로 다른 범주(계통오차 vs 누락 물리항) 중 근접 경합 가설 기록
+                sys_set = {"x_offset", "const_offset", "linear_drift", "quad_drift", "gain_drift"}
+                win_is_sys = ev_win.kind in sys_set
+                competing = [
+                    {
+                        "tag": ev_c.tag,
+                        "title": describe_event_tag(ev_c.tag),
+                        "score_gap": float(win_score - sc_c),
+                    }
+                    for ev_c, _, sc_c in passed_cands[1:]
+                    if (ev_c.kind in sys_set) != win_is_sys and (win_score - sc_c) <= 15.0
+                ]
+                ev_win.meta["competing"] = competing
                 log_step(
                     f"[Round {rd}: +{ev_win.tag}] dEvid=+{win_state.log_evidence - cur_state.log_evidence:.2f}, "
                     f"dELPD=+{win_state.cv_elpd - cur_state.cv_elpd:.2f}, "
@@ -2741,6 +2799,71 @@ def _describe_missing_physics_item(
             f"기생 공진(Parasitic resonance), 미고려 에너지 준위/스펙트럼 선, 또는 특정 구간에서의 국소 비선형 전이 현상일 가능성이 높다. "
             f"해당 항 포함 시 부분 잔차 RMSE가 `{fmt_num(rms_part, 4)}` → `{fmt_num(rms_fin, 4)}`로 **{red_pct:.1f}% 개선**되었다."
         )
+    elif ev.kind == "drag_quad":
+        k_v, k_s = vals[0], stds[0]
+        x_span = max(2.0 * (x_mid - x_min), 1e-15)
+        tau_c = float(x_span / max(abs(k_v), 1e-30))
+        tau_s = float(tau_c * k_s / max(abs(k_v), 1e-30))
+
+        sym_latex = (
+            r"f(x) = f_0(x_{\min}) + \bigl(f_0(x) - f_0(x_{\min})\bigr)\cdot"
+            r"\frac{2\ln\cosh(s)}{s^2}, \quad s = \frac{x - x_{\min}}{\tau_c}"
+        )
+        num_latex = (
+            rf"s(x) = ({fmt_num(k_v, 4)} \pm {fmt_num(k_s, 3)})\,"
+            rf"\frac{{x - {fmt_num(x_min, 4)}}}{{{fmt_num(x_span, 4)}}}"
+            rf"\;\;(\tau_c \approx {fmt_num(tau_c, 4)} \pm {fmt_num(tau_s, 3)})"
+        )
+        metrics = {
+            "추정 형태": "2차 비선형 항력 / 공기저항 감쇠 (F_d ∝ v²)",
+            "무차원 항력 계수 (k_dq)": f"{fmt_num(k_v, 4)} ± {fmt_num(k_s, 3)}",
+            "특성 시간·스케일 (τ_c = x_span/k)": f"{fmt_num(tau_c, 4)} ± {fmt_num(tau_s, 3)}",
+            "기여 RMS": fmt_num(rms_term, 4),
+            "자유낙하 종단속도 환산식": "v_T = g · τ_c",
+        }
+        prose = (
+            f"**[누락된 물리항 분석 — 2차 비선형 항력 / 공기저항 (`{ev.tag}`)]**\n\n"
+            f"독립변수가 진행될수록 이상 이론곡선 $f_0(x)$ 대비 변화량이 비선형적으로 억제·포화되는 감쇠 구조가 분리되었다{evid_txt}. "
+            f"추정된 무차원 항력 강도는 $k_{{\\text{{dq}}}} = {fmt_num(k_v, 4)} \\pm {fmt_num(k_s, 3)}$이며, "
+            f"이는 특성 스케일 $\\tau_c = {fmt_num(tau_c, 4)} \\pm {fmt_num(tau_s, 3)}$에 해당한다. "
+            f"자유낙하 운동($f_0(t) = y_0 + \\frac{{1}}{{2}}gt^2$)의 경우 정확히 2차 공기저항($F_d \\propto v^2$)의 해석해 "
+            f"$y_0 + \\frac{{v_T^2}}{{g}}\\ln\\cosh(gt/v_T)$ (종단속도 $v_T = g\\tau_c$)에 대응하며, "
+            f"해당 물리항 반영 시 부분 잔차 RMSE가 `{fmt_num(rms_part, 4)}`에서 `{fmt_num(rms_fin, 4)}`로 **{red_pct:.1f}% 감소**하였다."
+        )
+    elif ev.kind == "drag_linear":
+        k_v, k_s = vals[0], stds[0]
+        x_span = max(2.0 * (x_mid - x_min), 1e-15)
+        gamma_c = float(abs(k_v) / x_span)
+        gamma_s = float(k_s / x_span)
+        tau_c = float(1.0 / max(gamma_c, 1e-30))
+
+        sym_latex = (
+            r"f(x) = f_0(x_{\min}) + \bigl(f_0(x) - f_0(x_{\min})\bigr)\cdot"
+            r"\frac{2\left(s - 1 + e^{-s}\right)}{s^2}, \quad s = \gamma (x - x_{\min})"
+        )
+        num_latex = (
+            rf"s(x) = ({fmt_num(gamma_c, 4)} \pm {fmt_num(gamma_s, 3)})\,"
+            rf"(x - {fmt_num(x_min, 4)})"
+            rf"\;\;(\tau_c = 1/\gamma \approx {fmt_num(tau_c, 4)})"
+        )
+        metrics = {
+            "추정 형태": "1차 점성 항력 / 선형 공기저항 감쇠 (F_d ∝ v)",
+            "무차원 항력 계수 (k_dl)": f"{fmt_num(k_v, 4)} ± {fmt_num(k_s, 3)}",
+            "감쇠 계수 (γ = b/m)": f"{fmt_num(gamma_c, 4)} ± {fmt_num(gamma_s, 3)}",
+            "특성 시간 (τ_c = 1/γ)": fmt_num(tau_c, 4),
+            "기여 RMS": fmt_num(rms_term, 4),
+        }
+        prose = (
+            f"**[누락된 물리항 분석 — 1차 점성 항력 / 선형 공기저항 (`{ev.tag}`)]**\n\n"
+            f"이론곡선 대비 진행에 따라 3차 섭동($-t^3$) 형태로 감속되는 점성 저항 시그니처가 분리되었다{evid_txt}. "
+            f"추정된 감쇠 계수는 $\\gamma = {fmt_num(gamma_c, 4)} \\pm {fmt_num(gamma_s, 3)}$ (특성 시간 $\\tau_c = {fmt_num(tau_c, 4)}$)로, "
+            f"저속 유체 내 스토크스 저항($F_d = -bv$) 또는 선형 마찰·점성 감쇠가 초기 이론식에서 누락되었음을 시사한다. "
+            f"반영 후 부분 잔차 RMSE가 `{fmt_num(rms_part, 4)}` → `{fmt_num(rms_fin, 4)}`로 **{red_pct:.1f}% 개선**되었다."
+        )
+    else:  # exp_background
+        A_v, k_v = vals
+        A_s, k_s = stds
+        )
     else:  # exp_background
         A_v, k_v = vals
         A_s, k_s = stds
@@ -2853,6 +2976,7 @@ def build_itemized_report_analyses(
             "lag1_part": lag1_part,
             "dw_fin": dw_fin,
             "stage_meta": stage_meta,
+            "competing": ev.meta.get("competing", []),
         }
 
         if ev.kind in SYSTEMATIC_KINDS:
@@ -2945,7 +3069,7 @@ def build_itemized_report_analyses(
                 "",
             ]
     else:
-        md_lines.append("- 통계적으로 유의한 누락 물리항(주기 간섭·국소 피크·지수 배경)이 탐지되지 않았습니다.\n")
+        md_lines.append("- 통계적으로 유의한 누락 물리항(주기 간섭·국소 피크·지수 배경·공기저항/항력 감쇠)이 탐지되지 않았습니다.\n")
 
     return {
         "systematic_items": systematic_items,
@@ -3298,13 +3422,21 @@ def render_lab_report_tab(res: dict) -> None:
                     key=f"sys_item_fig_{idx}_{it['tag']}",
                 )
                 st.markdown(it["prose"])
+                if it.get("competing"):
+                    comp_txt = ", ".join(
+                        f"**{c['title']}** (점수 차 Δ={c['score_gap']:.1f})" for c in it["competing"]
+                    )
+                    st.warning(
+                        f"⚖️ **축퇴·경합 가설 참고:** 현재 데이터 구간에서는 반대 범주의 {comp_txt} 모델도 유사한 잔차 설명력을 보였습니다. "
+                        "실험 물리 조건을 고려해 최종 해석을 확정하세요."
+                    )
                 with st.expander("복사용 분석글 원문 보기"):
                     st.code(it["prose"], language="markdown")
 
     st.divider()
     st.subheader("2. 누락된 물리항(Missing Physical Terms) 개별 분석")
     if not phys_items:
-        st.info("통계적으로 유의한 누락 물리항(주기 간섭·국소 피크·지수 배경)이 탐지되지 않았습니다.")
+        st.info("통계적으로 유의한 누락 물리항(주기 간섭·국소 피크·지수 배경·공기저항/항력 감쇠)이 탐지되지 않았습니다.")
     else:
         for idx, it in enumerate(phys_items, 1):
             with st.container(border=True):
@@ -3328,6 +3460,14 @@ def render_lab_report_tab(res: dict) -> None:
                     key=f"phys_item_fig_{idx}_{it['tag']}",
                 )
                 st.markdown(it["prose"])
+                if it.get("competing"):
+                    comp_txt = ", ".join(
+                        f"**{c['title']}** (점수 차 Δ={c['score_gap']:.1f})" for c in it["competing"]
+                    )
+                    st.warning(
+                        f"⚖️ **축퇴·경합 가설 참고:** 현재 데이터 구간에서는 반대 범주의 {comp_txt} 모델도 유사한 잔차 설명력을 보였습니다. "
+                        "실험 물리 조건을 고려해 최종 해석을 확정하세요."
+                    )
                 with st.expander("복사용 분석글 원문 보기"):
                     st.code(it["prose"], language="markdown")
 
